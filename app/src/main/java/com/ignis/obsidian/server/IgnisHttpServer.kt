@@ -630,7 +630,7 @@ class IgnisHttpServer(
                 val regex = Regex("""<script[^>]+src=["']([^"']+)["'][^>]*>""", RegexOption.IGNORE_CASE)
                 val matches = regex.findAll(content)
                 for (m in matches) {
-                    val src = m.groupValues[1].trim().trimStart('/')
+                    val src = m.groupValues[1].trim().removePrefix("./").trimStart('/')
                     scripts.add("/assets/obsidian/$src")
                 }
             } catch (e: Exception) {
@@ -661,9 +661,14 @@ class IgnisHttpServer(
                     scripts.add("/assets/obsidian/$s")
                 }
             }
-            if (scripts.isEmpty() && File(obsidianDir, "app.js").exists()) {
-                scripts.add("/assets/obsidian/app.js")
-            }
+        }
+
+        // 兜底：Obsidian 1.15+ 的 index.html 可能不再使用静态 <script src="app.js">，
+        // 若解析结果中缺少 app.js 且本地存在该文件，则自动追加到末尾；旧版本已包含 app.js 时不会重复添加。
+        if (scripts.none { it.substringBefore('?').endsWith("/app.js", ignoreCase = true) } &&
+            File(obsidianDir, "app.js").exists()
+        ) {
+            scripts.add("/assets/obsidian/app.js")
         }
 
         val ignisMgr = com.ignis.obsidian.util.IgnisComponentManager(context)

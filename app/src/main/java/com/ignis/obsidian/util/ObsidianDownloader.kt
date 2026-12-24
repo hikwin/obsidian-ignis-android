@@ -30,8 +30,8 @@ class ObsidianDownloader(private val context: Context) {
     private val prefs = context.getSharedPreferences("obsidian_config", Context.MODE_PRIVATE)
 
     companion object {
-        const val DEFAULT_VERSION = "v1.14.4"
-        val PRESET_VERSIONS = listOf("v1.14.4", "v1.12.7", "v1.12.4", "v1.11.7", "v1.10.6")
+        const val DEFAULT_VERSION = "v1.15.1"
+        val PRESET_VERSIONS = listOf("v1.15.1", "v1.14.4", "v1.12.7", "v1.12.4", "v1.11.7", "v1.10.6")
 
         // 镜像加速源前缀
         val MIRROR_PRESETS = listOf(

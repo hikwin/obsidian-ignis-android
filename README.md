@@ -31,7 +31,13 @@
    - 自动获取并展示本机局域网 IP（如 `http://192.168.x.x:8080/`），同一 Wi-Fi 下的电脑、平板、其他手机可通过浏览器无缝访问。
    - 配置 Android 前台服务（Foreground Service）与持久通知栏，锁屏与后台依然保持服务在线。
 
-4. **内置全屏原生浏览体验（WebView）**：
+4. **内置公网远程穿透（基于 localhost.run，免验证码/密码拦截）**：
+   - 基于标准 SSH 远程端口转发协议实现，开箱即用，**完全免费且无需注册任何账号**。
+   - 一键开启公网访问，全自动向公共网关申请分配专属的随机 HTTPS 域名（形如 `https://xxxx.lhr.life`）。
+   - **100% 直达无拦截**：外部设备浏览器打开即进，没有任何防钓鱼拦截页、倒计时或输入公网 IP 验证的繁琐操作。
+   - 支持智能双端口连接（默认 22 端口，失败自动回退到 443 端口），无惧移动运营商端口拦截；内置长连接心跳保活与异常自动重连。
+
+5. **内置全屏原生浏览体验（WebView）**：
    - 在应用内点击“在应用内打开 Obsidian”，直接进入内置 WebView 全屏界面，享受接近桌面客户端的原生级体验。
    - 适配 Android 返回键导航与文件上传选择器。
 
@@ -52,6 +58,8 @@ app/src/main/
 │   │   ├── IgnisHttpServer.kt   # Android 嵌入式 HTTP 服务器（全面替代 PHP）
 │   │   ├── IgnisServerService.kt# 前台持久服务与通知栏管理
 │   │   └── VaultManager.kt      # Markdown 知识库与本地存储管理
+│   ├── tunnel/
+│   │   └── LocalhostRunClient.kt# 基于 localhost.run 的公网免验证穿透客户端
 │   ├── ui/
 │   │   └── ObsidianWebViewActivity.kt # 内置全屏浏览 Activity
 │   └── util/

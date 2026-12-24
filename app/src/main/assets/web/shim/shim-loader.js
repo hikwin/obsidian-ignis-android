@@ -6295,6 +6295,25 @@ Please retry the action that brought you here. The files will be provided automa
       }
       resync();
     });
+    let pollTimer = null;
+    function startPolling() {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (!document.hidden && !window.__ignisBooting) {
+          resync();
+        }
+      }, 2000);
+      window.addEventListener("focus", () => {
+        if (!window.__ignisBooting) {
+          resync();
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && !window.__ignisBooting) {
+          resync();
+        }
+      });
+    }
     function connect2(vaultId2) {
       wsClient2.connect(vaultId2);
       startPolling();

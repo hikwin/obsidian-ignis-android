@@ -22,6 +22,11 @@ import java.util.zip.ZipInputStream
  */
 class IgnisComponentManager(private val context: Context) {
 
+    data class IgnisPresetOption(
+        val label: String,
+        val tagName: String // 空字符串表示自动获取最新 Release (latest)
+    )
+
     data class IgnisReleaseInfo(
         val tagName: String,
         val title: String,
@@ -51,7 +56,15 @@ class IgnisComponentManager(private val context: Context) {
         const val DEFAULT_IGNIS_VERSION = "v0.8.17"
         const val DEFAULT_OBSIDIAN_VERSION = "v1.14.4"
         const val GITHUB_REPO_API = "https://api.github.com/repos/hikwin/ignis/releases/latest"
+        const val GITHUB_REPO_TAG_API = "https://api.github.com/repos/hikwin/ignis/releases/tags/"
         const val GITHUB_REPO_LATEST_PAGE = "https://github.com/hikwin/ignis/releases/latest"
+
+        // 常见预设版本列表（包含最新版标签、当前版本与上个版本）
+        val PRESET_RELEASES = listOf(
+            IgnisPresetOption("最新版 (Latest)", ""),
+            IgnisPresetOption("v0.9.1 (适配 Obsidian v1.15.1)", "v0.9.1+obsidian.1.15.1-release"),
+            IgnisPresetOption("v0.8.17 (适配 Obsidian v1.14.4)", "v0.8.17+obsidian.1.14.4-release")
+        )
 
         // 正则提取支持的 Obsidian 版本，如 obsidian.1.14.4 -> 1.14.4
         val OBSIDIAN_VERSION_REGEX = Regex("""(?i)obsidian[.\-_](\d+(?:\.\d+)+)""")
@@ -129,6 +142,70 @@ class IgnisComponentManager(private val context: Context) {
             zipDownloadUrl = assetUrl,
             releaseNotes = body
         )
+    }
+
+    /**
+     * 根据指定 Tag 获取 Release 信息；若 tagName 为空，则自动获取最新 Release (latest)
+     */
+    suspend fun fetchReleaseInfo(tagName: String = "", mirrorPrefix: String = ""): Result<IgnisReleaseInfo> {
+        val cleanTag = tagName.trim()
+        if (cleanTag.isBlank()) {
+            return fetchLatestReleaseInfo(mirrorPrefix)
+        }
+        return withContext(Dispatchers.IO) {
+            val encodedTag = URLEncoder.encode(cleanTag, "UTF-8").replace("+", "%2B")
+            val fallbackZipUrl = "https://github.com/hikwin/ignis/releases/download/$encodedTag/ignis-shims.zip"
+
+            // 若未指定镜像源，尝试先查 GitHub REST API 获取精确 Release 元数据；失败或使用镜像时直接拼装下载地址兜底
+            if (mirrorPrefix.isBlank()) {
+                try {
+                    val request = Request.Builder()
+                        .url("$GITHUB_REPO_TAG_API$encodedTag")
+                        .header("User-Agent", "Mozilla/5.0 (Android; Mobile) OBServer/1.0")
+                        .header("Accept", "application/vnd.github.v3+json")
+                        .build()
+
+                    val response = client.newCall(request).execute()
+                    if (response.isSuccessful) {
+                        val jsonStr = response.body?.string() ?: ""
+                        if (jsonStr.isNotBlank()) {
+                            val root = JsonParser.parseString(jsonStr).asJsonObject
+                            val tag = root.get("tag_name")?.asString ?: cleanTag
+                            val title = root.get("name")?.asString ?: tag
+                            val body = root.get("body")?.asString ?: ""
+
+                            var zipUrl = ""
+                            val assets = root.getAsJsonArray("assets")
+                            if (assets != null) {
+                                for (item in assets) {
+                                    val assetObj = item.asJsonObject
+                                    val name = assetObj.get("name")?.asString ?: ""
+                                    if (name.equals("ignis-shims.zip", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true)) {
+                                        zipUrl = assetObj.get("browser_download_url")?.asString ?: ""
+                                        break
+                                    }
+                                }
+                            }
+                            if (zipUrl.isBlank()) {
+                                zipUrl = fallbackZipUrl
+                            }
+                            return@withContext Result.success(parseReleaseMetadata(tag, title, body, zipUrl))
+                        }
+                    }
+                } catch (_: Exception) {
+                    // API 受限或超时时回退至直链拼接，确保镜像加速模式下也能正常下载指定版本
+                }
+            }
+
+            Result.success(
+                parseReleaseMetadata(
+                    tagName = cleanTag,
+                    title = "Ignis Shims ($cleanTag)",
+                    body = "",
+                    assetUrl = fallbackZipUrl
+                )
+            )
+        }
     }
 
     /**
