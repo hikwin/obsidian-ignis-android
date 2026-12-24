@@ -46,8 +46,8 @@ class IgnisComponentManager(private val context: Context) {
     private val prefs = context.getSharedPreferences("ignis_component_config", Context.MODE_PRIVATE)
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -254,36 +254,44 @@ class IgnisComponentManager(private val context: Context) {
                 }
             }
 
-            // 策略 2: API 受限或失败时，根据 GitHub releases/latest 重定向解析 Tag
+            // 策略 2: API 受限或失败时，按候选源依次通过 GitHub releases/latest 重定向解析 Tag
             val redirectClient = OkHttpClient.Builder()
                 .followRedirects(true)
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
+                .followSslRedirects(true)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
                 .build()
 
-            val pageUrl = if (mirrorPrefix.isNotBlank()) {
-                val prefix = if (mirrorPrefix.endsWith("/")) mirrorPrefix else "$mirrorPrefix/"
-                "$prefix$GITHUB_REPO_LATEST_PAGE"
-            } else {
-                GITHUB_REPO_LATEST_PAGE
+            val candidates = ObsidianDownloader.buildCandidateSources(mirrorPrefix)
+            for ((_, prefix) in candidates) {
+                try {
+                    val pageUrl = if (prefix.isNotBlank()) "$prefix$GITHUB_REPO_LATEST_PAGE" else GITHUB_REPO_LATEST_PAGE
+                    val pageReq = Request.Builder()
+                        .url(pageUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Android; Mobile) OBServer/1.0")
+                        .build()
+
+                    redirectClient.newCall(pageReq).execute().use { pageResp ->
+                        val finalUrl = pageResp.request.url.toString()
+                        val html = pageResp.body?.string() ?: ""
+                        val tag = if (finalUrl.contains("/releases/tag/")) {
+                            finalUrl.substringAfter("/releases/tag/").substringBefore("?").substringBefore("/")
+                        } else {
+                            Regex("""/hikwin/ignis/releases/tag/([^"'?#/\s]+)""").find(html)?.groupValues?.get(1) ?: ""
+                        }
+                        if (tag.isNotBlank()) {
+                            val encodedTag = URLEncoder.encode(tag, "UTF-8").replace("+", "%2B")
+                            val zipUrl = "https://github.com/hikwin/ignis/releases/download/$encodedTag/ignis-shims.zip"
+                            val info = parseReleaseMetadata(tag, "Ignis Shims ($tag)", "", zipUrl)
+                            return@withContext Result.success(info)
+                        }
+                    }
+                } catch (_: Exception) {
+                    continue
+                }
             }
 
-            val pageReq = Request.Builder()
-                .url(pageUrl)
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile) OBServer/1.0")
-                .build()
-
-            val pageResp = redirectClient.newCall(pageReq).execute()
-            val finalUrl = pageResp.request.url.toString()
-            if (finalUrl.contains("/releases/tag/")) {
-                val tag = finalUrl.substringAfter("/releases/tag/").substringBefore("?").substringBefore("/")
-                val encodedTag = URLEncoder.encode(tag, "UTF-8").replace("+", "%2B")
-                val zipUrl = "https://github.com/hikwin/ignis/releases/download/$encodedTag/ignis-shims.zip"
-                val info = parseReleaseMetadata(tag, "Ignis Shims ($tag)", "", zipUrl)
-                return@withContext Result.success(info)
-            }
-
-            Result.failure(Exception("无法获取 Release 信息，HTTP 响应码: ${response.code}"))
+            Result.failure(Exception("无法获取 Release 信息，请检查网络或更换镜像后重试"))
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -298,69 +306,92 @@ class IgnisComponentManager(private val context: Context) {
         callback: UpdateCallback
     ) = withContext(Dispatchers.IO) {
         val rawUrl = releaseInfo.zipDownloadUrl
-        val downloadUrl = if (mirrorPrefix.isNotBlank()) {
-            val prefix = if (mirrorPrefix.endsWith("/")) mirrorPrefix else "$mirrorPrefix/"
-            "$prefix$rawUrl"
-        } else {
-            rawUrl
-        }
-
+        val candidates = ObsidianDownloader.buildCandidateSources(mirrorPrefix)
         val tempZipFile = File(context.cacheDir, "ignis_shims_download.zip")
         val targetDir = getIgnisWebDir()
+        var downloadedSuccess = false
+        var lastError = "所有下载源均失败"
 
         try {
-            callback.onLog("开始请求组件压缩包: $downloadUrl")
-            val request = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile) OBServer/1.0")
-                .build()
+            for ((sourceName, prefix) in candidates) {
+                val downloadUrl = if (prefix.isNotBlank()) "$prefix$rawUrl" else rawUrl
+                callback.onLog("尝试使用 [$sourceName] 请求组件压缩包: $downloadUrl")
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                callback.onError("下载请求失败，HTTP 状态码: ${response.code}")
-                return@withContext
-            }
+                try {
+                    val request = Request.Builder()
+                        .url(downloadUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Android; Mobile) OBServer/1.0")
+                        .build()
 
-            val body = response.body
-            if (body == null) {
-                callback.onError("响应正文为空")
-                return@withContext
-            }
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            lastError = "$sourceName 返回 HTTP ${response.code}"
+                            callback.onLog("⚠️ $lastError，自动切换下一个下载源...")
+                            return@use
+                        }
 
-            val totalBytes = body.contentLength()
-            var downloadedBytes = 0L
-            val startTime = System.currentTimeMillis()
-            var lastUpdate = 0L
+                        val body = response.body
+                        if (body == null) {
+                            lastError = "$sourceName 响应正文为空"
+                            callback.onLog("⚠️ $lastError，自动切换下一个下载源...")
+                            return@use
+                        }
 
-            callback.onLog("正在下载 ignis-shims.zip (${if (totalBytes > 0) "${totalBytes / 1024} KB" else "流式传输"})...")
+                        val totalBytes = body.contentLength()
+                        var downloadedBytes = 0L
+                        val startTime = System.currentTimeMillis()
+                        var lastUpdate = 0L
 
-            body.byteStream().use { input ->
-                BufferedOutputStream(FileOutputStream(tempZipFile)).use { output ->
-                    val buffer = ByteArray(16 * 1024)
-                    var read: Int
-                    while (input.read(buffer).also { read = it } != -1) {
-                        output.write(buffer, 0, read)
-                        downloadedBytes += read
+                        callback.onLog("正在从 [$sourceName] 下载 ignis-shims.zip (${if (totalBytes > 0) "${totalBytes / 1024} KB" else "流式传输"})...")
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastUpdate >= 250) {
-                            lastUpdate = now
-                            val elapsed = maxOf(0.001, (now - startTime) / 1000.0)
-                            val speedBytes = downloadedBytes / elapsed
-                            val speedStr = if (speedBytes >= 1024 * 1024) {
-                                String.format("%.2f MB/s", speedBytes / (1024 * 1024))
-                            } else {
-                                String.format("%.1f KB/s", speedBytes / 1024)
+                        body.byteStream().use { input ->
+                            BufferedOutputStream(FileOutputStream(tempZipFile)).use { output ->
+                                val buffer = ByteArray(16 * 1024)
+                                var read: Int
+                                while (input.read(buffer).also { read = it } != -1) {
+                                    output.write(buffer, 0, read)
+                                    downloadedBytes += read
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUpdate >= 250) {
+                                        lastUpdate = now
+                                        val elapsed = maxOf(0.001, (now - startTime) / 1000.0)
+                                        val speedBytes = downloadedBytes / elapsed
+                                        val speedStr = if (speedBytes >= 1024 * 1024) {
+                                            String.format("%.2f MB/s", speedBytes / (1024 * 1024))
+                                        } else {
+                                            String.format("%.1f KB/s", speedBytes / 1024)
+                                        }
+                                        val percentage = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes * 100f) else 0f
+                                        callback.onProgress(percentage, downloadedBytes, totalBytes, speedStr)
+                                    }
+                                }
                             }
-                            val percentage = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes * 100f) else 0f
-                            callback.onProgress(percentage, downloadedBytes, totalBytes, speedStr)
+                        }
+
+                        if (isValidZipFile(tempZipFile) && (totalBytes <= 0 || downloadedBytes >= totalBytes)) {
+                            callback.onProgress(100f, downloadedBytes, downloadedBytes, "下载完成")
+                            callback.onLog("✅ [$sourceName] 下载完成，开始解压与部署组件...")
+                            downloadedSuccess = true
+                        } else {
+                            tempZipFile.delete()
+                            lastError = "$sourceName 下载的文件校验失败（非有效 ZIP 包）"
+                            callback.onLog("⚠️ $lastError，自动切换下一个下载源...")
                         }
                     }
+                } catch (e: Exception) {
+                    tempZipFile.delete()
+                    lastError = "$sourceName 连接失败: ${e.message}"
+                    callback.onLog("⚠️ $lastError，自动切换下一个下载源...")
                 }
+
+                if (downloadedSuccess) break
             }
 
-            callback.onProgress(100f, downloadedBytes, downloadedBytes, "下载完成")
-            callback.onLog("下载完成，开始解压与部署组件...")
+            if (!downloadedSuccess) {
+                callback.onError(lastError)
+                return@withContext
+            }
 
             // 解压 ZIP 文件
             val shimDir = File(targetDir, "shim")
@@ -427,6 +458,23 @@ class IgnisComponentManager(private val context: Context) {
             if (tempZipFile.exists()) {
                 tempZipFile.delete()
             }
+        }
+    }
+
+    private fun isValidZipFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 64) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(4)
+                val read = fis.read(header)
+                read == 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 

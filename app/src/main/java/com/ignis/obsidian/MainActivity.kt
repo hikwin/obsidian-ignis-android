@@ -21,15 +21,15 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.ignis.obsidian.databinding.ActivityMainBinding
+import com.ignis.obsidian.databinding.DialogAppUpdateBinding
 import com.ignis.obsidian.databinding.DialogCreateVaultBinding
 import com.ignis.obsidian.databinding.DialogDownloadObsidianBinding
 import com.ignis.obsidian.databinding.DialogOpenLocalVaultBinding
 import com.ignis.obsidian.databinding.DialogUpdateIgnisBinding
 import com.ignis.obsidian.server.IgnisServerService
 import com.ignis.obsidian.server.VaultManager
-import com.ignis.obsidian.tunnel.TunnelProvider
-import com.ignis.obsidian.tunnel.TunnelStatus
 import com.ignis.obsidian.ui.ObsidianWebViewActivity
+import com.ignis.obsidian.util.AppUpdateManager
 import com.ignis.obsidian.util.IgnisComponentManager
 import com.ignis.obsidian.util.NetworkUtils
 import com.ignis.obsidian.util.ObsidianDownloader
@@ -43,7 +43,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var downloader: ObsidianDownloader
     private lateinit var vaultManager: VaultManager
     private lateinit var ignisManager: IgnisComponentManager
+    private lateinit var appUpdateManager: AppUpdateManager
     private var pendingVaultLoad: Pair<String, String>? = null
+    private var pendingInstallApk: File? = null
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -102,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         downloader = ObsidianDownloader(this)
         vaultManager = VaultManager(this)
         ignisManager = IgnisComponentManager(this)
+        appUpdateManager = AppUpdateManager(this)
 
         checkPermissions()
         initHeaderControls()
@@ -109,17 +112,13 @@ class MainActivity : AppCompatActivity() {
         initCoreControls()
         initIgnisControls()
         initVaultControls()
+        initAppUpdateControls()
         observeServerState()
     }
 
     override fun onResume() {
         super.onResume()
         updateServerUi(IgnisServerService.isRunning, IgnisServerService.currentUrl)
-        updateTunnelUi(
-            IgnisServerService.tunnelStatus,
-            IgnisServerService.currentTunnelUrl,
-            IgnisServerService.currentTunnelMessage
-        )
         updateCoreStatus()
         updateIgnisStatus()
         refreshVaultList()
@@ -129,6 +128,15 @@ class MainActivity : AppCompatActivity() {
         if (pending != null && isExternalStorageAccessGranted()) {
             pendingVaultLoad = null
             onLocalPathSelected(pending.first, pending.second)
+        }
+
+        // 检查用户授予安装未知来源应用权限后返回的情况
+        val apkToInstall = pendingInstallApk
+        if (apkToInstall != null && apkToInstall.exists()) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+                pendingInstallApk = null
+                launchApkInstaller(apkToInstall)
+            }
         }
     }
 
@@ -166,51 +174,9 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("ignis_settings", Context.MODE_PRIVATE)
         val savedPort = prefs.getInt("server_port", 8080)
         val savedAccessCode = prefs.getString("server_access_code", "") ?: ""
-        val savedTunnelEnabled = prefs.getBoolean("tunnel_enabled", false)
-        val savedProvider = TunnelProvider.fromId(
-            prefs.getString("tunnel_provider", TunnelProvider.CLOUDFLARE.id)
-        )
 
         binding.etPort.setText(savedPort.toString())
         binding.etAccessCode.setText(savedAccessCode)
-        binding.switchLocaltunnel.isChecked = savedTunnelEnabled
-
-        val providers = TunnelProvider.entries
-        val providerAdapter = createObsidianSpinnerAdapter(providers.map { it.displayName })
-        binding.spTunnelProvider.adapter = providerAdapter
-        val savedProviderIdx = providers.indexOf(savedProvider).coerceAtLeast(0)
-        binding.spTunnelProvider.setSelection(savedProviderIdx, false)
-
-        var lastSelectedProvider = savedProvider
-        binding.spTunnelProvider.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val selected = providers[position]
-                if (selected != lastSelectedProvider) {
-                    lastSelectedProvider = selected
-                    prefs.edit().putString("tunnel_provider", selected.id).apply()
-                    if (IgnisServerService.isRunning && binding.switchLocaltunnel.isChecked) {
-                        IgnisServerService.setTunnelProvider(this@MainActivity, selected)
-                    }
-                }
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-
-        binding.switchLocaltunnel.setOnCheckedChangeListener { _, isChecked ->
-            val selectedProvider = getSelectedTunnelProvider()
-            prefs.edit()
-                .putBoolean("tunnel_enabled", isChecked)
-                .putString("tunnel_provider", selectedProvider.id)
-                .apply()
-            if (IgnisServerService.isRunning) {
-                IgnisServerService.setTunnelEnabled(this, isChecked, selectedProvider)
-            } else {
-                updateTunnelUi(
-                    TunnelStatus.STOPPED,
-                    "", ""
-                )
-            }
-        }
 
         binding.btnToggleServer.setOnClickListener {
             if (IgnisServerService.isRunning) {
@@ -223,16 +189,12 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 val accessCode = binding.etAccessCode.text.toString().trim()
-                val enableTunnel = binding.switchLocaltunnel.isChecked
-                val selectedProvider = getSelectedTunnelProvider()
                 prefs.edit()
                     .putInt("server_port", port)
                     .putString("server_access_code", accessCode)
-                    .putBoolean("tunnel_enabled", enableTunnel)
-                    .putString("tunnel_provider", selectedProvider.id)
                     .apply()
 
-                IgnisServerService.startService(this, port, accessCode, enableTunnel, selectedProvider)
+                IgnisServerService.startService(this, port, accessCode)
             }
         }
 
@@ -245,17 +207,13 @@ class MainActivity : AppCompatActivity() {
             val portStr = binding.etPort.text.toString().trim()
             val port = portStr.toIntOrNull() ?: 8080
             val accessCode = binding.etAccessCode.text.toString().trim()
-            val enableTunnel = binding.switchLocaltunnel.isChecked
-            val selectedProvider = getSelectedTunnelProvider()
             prefs.edit()
                 .putInt("server_port", port)
                 .putString("server_access_code", accessCode)
-                .putBoolean("tunnel_enabled", enableTunnel)
-                .putString("tunnel_provider", selectedProvider.id)
                 .apply()
 
             if (!IgnisServerService.isRunning) {
-                IgnisServerService.startService(this, port, accessCode, enableTunnel, selectedProvider)
+                IgnisServerService.startService(this, port, accessCode)
             }
 
             val targetUrl = getActiveUrl()
@@ -282,23 +240,6 @@ class MainActivity : AppCompatActivity() {
             clipboard.setPrimaryClip(ClipData.newPlainText("Obsidian URL", url))
             Toast.makeText(this, "已复制局域网访问地址到剪贴板", Toast.LENGTH_SHORT).show()
         }
-
-        binding.btnCopyTunnelUrl.setOnClickListener {
-            val url = getActiveTunnelUrl()
-            if (url.isNotBlank()) {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Obsidian Tunnel URL", url))
-                Toast.makeText(this, "已复制公网直达访问链接到剪贴板", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "公网地址尚未就绪", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun getSelectedTunnelProvider(): TunnelProvider {
-        val idx = binding.spTunnelProvider.selectedItemPosition
-        val providers = TunnelProvider.entries
-        return if (idx in providers.indices) providers[idx] else TunnelProvider.CLOUDFLARE
     }
 
     private fun getActivePort(): Int {
@@ -326,31 +267,10 @@ class MainActivity : AppCompatActivity() {
         return "http://$ip:$port/?vault=$vault"
     }
 
-    private fun getActiveTunnelUrl(baseTunnelUrl: String = IgnisServerService.currentTunnelUrl): String {
-        if (baseTunnelUrl.isBlank()) return ""
-        val vault = try {
-            java.net.URLEncoder.encode(vaultManager.getDefaultVaultId(), "UTF-8")
-        } catch (_: Exception) {
-            vaultManager.getDefaultVaultId()
-        }
-        return "$baseTunnelUrl/?vault=$vault"
-    }
-
     private fun observeServerState() {
         IgnisServerService.onStateChangeListener = { running, url ->
             runOnUiThread {
                 updateServerUi(running, url)
-                updateTunnelUi(
-                    IgnisServerService.tunnelStatus,
-                    IgnisServerService.currentTunnelUrl,
-                    IgnisServerService.currentTunnelMessage
-                )
-            }
-        }
-
-        IgnisServerService.onTunnelStateChangeListener = { status, url, msg ->
-            runOnUiThread {
-                updateTunnelUi(status, url, msg)
             }
         }
     }
@@ -376,55 +296,6 @@ class MainActivity : AppCompatActivity() {
             binding.btnToggleServer.setBackgroundColor(ContextCompat.getColor(this, R.color.obsidian_primary))
             binding.etPort.isEnabled = true
             binding.etAccessCode.isEnabled = true
-        }
-    }
-
-    private fun updateTunnelUi(
-        status: TunnelStatus,
-        url: String,
-        message: String
-    ) {
-        val isChecked = binding.switchLocaltunnel.isChecked
-        if (!isChecked) {
-            binding.layoutTunnelDetails.visibility = View.GONE
-            return
-        }
-
-        binding.layoutTunnelDetails.visibility = View.VISIBLE
-
-        when (status) {
-            TunnelStatus.STOPPED -> {
-                if (IgnisServerService.isRunning) {
-                    binding.tvTunnelStatus.text = "状态: 穿透已断开"
-                } else {
-                    binding.tvTunnelStatus.text = "状态: 等待启动本地服务"
-                }
-                binding.tvTunnelStatus.setTextColor(ContextCompat.getColor(this, R.color.obsidian_text_sub))
-                binding.tvTunnelUrl.visibility = View.GONE
-                binding.btnCopyTunnelUrl.visibility = View.GONE
-            }
-            TunnelStatus.CONNECTING -> {
-                binding.tvTunnelStatus.text = if (message.isNotBlank()) "状态: $message" else "状态: 正在建立公网隧道..."
-                binding.tvTunnelStatus.setTextColor(ContextCompat.getColor(this, R.color.obsidian_accent))
-                binding.tvTunnelUrl.visibility = View.GONE
-                binding.btnCopyTunnelUrl.visibility = View.GONE
-            }
-            TunnelStatus.CONNECTED -> {
-                val readyMsg = if (message.isNotBlank()) message else "公网隧道已就绪 (免验证直达)"
-                binding.tvTunnelStatus.text = "状态: $readyMsg"
-                binding.tvTunnelStatus.setTextColor(ContextCompat.getColor(this, R.color.status_green))
-
-                val fullTunnelUrl = getActiveTunnelUrl(url.ifBlank { IgnisServerService.currentTunnelUrl })
-                binding.tvTunnelUrl.text = fullTunnelUrl
-                binding.tvTunnelUrl.visibility = View.VISIBLE
-                binding.btnCopyTunnelUrl.visibility = View.VISIBLE
-            }
-            TunnelStatus.ERROR -> {
-                binding.tvTunnelStatus.text = "状态: 穿透异常 (${message.ifBlank { "网络超时" }})"
-                binding.tvTunnelStatus.setTextColor(ContextCompat.getColor(this, R.color.status_red))
-                binding.tvTunnelUrl.visibility = View.GONE
-                binding.btnCopyTunnelUrl.visibility = View.GONE
-            }
         }
     }
 
@@ -683,6 +554,192 @@ class MainActivity : AppCompatActivity() {
             showOpenLocalVaultDialog()
         }
         refreshVaultList()
+    }
+
+    private fun initAppUpdateControls() {
+        val currentVer = appUpdateManager.getCurrentVersionName()
+        binding.tvAppVersion.text = "当前版本: v$currentVer"
+
+        binding.btnCheckAppUpdate.setOnClickListener {
+            checkForAppUpdate()
+        }
+    }
+
+    private fun checkForAppUpdate() {
+        binding.btnCheckAppUpdate.isEnabled = false
+        binding.btnCheckAppUpdate.text = "正在检查更新..."
+
+        lifecycleScope.launch {
+            val result = appUpdateManager.checkUpdate()
+            runOnUiThread {
+                binding.btnCheckAppUpdate.isEnabled = true
+                binding.btnCheckAppUpdate.text = "🔍 检查应用更新"
+
+                if (result.isFailure) {
+                    val err = result.exceptionOrNull()?.message ?: "检查更新失败"
+                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+
+                val info = result.getOrThrow()
+                val currentVer = appUpdateManager.getCurrentVersionName()
+                if (AppUpdateManager.isNewerVersion(info.tagName, currentVer)) {
+                    showAppUpdateConfirmDialog(info, currentVer)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "当前已是最新版本 (v$currentVer)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun showAppUpdateConfirmDialog(
+        info: AppUpdateManager.UpdateInfo,
+        currentVer: String
+    ) {
+        val notesBlock = if (info.releaseNotes.isNotBlank()) {
+            "\n\n更新内容:\n${info.releaseNotes}"
+        } else {
+            ""
+        }
+        val msg = "发现新版本：${info.tagName}\n当前版本：v$currentVer$notesBlock"
+
+        AlertDialog.Builder(this)
+            .setTitle("🎉 发现新版本")
+            .setMessage(msg)
+            .setPositiveButton("立即更新") { _, _ ->
+                if (info.apkDownloadUrl.isBlank()) {
+                    Toast.makeText(
+                        this,
+                        "该版本暂未上传 APK 安装包，即将打开 Releases 页面",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    try {
+                        val intent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://github.com/hikwin/obsidian-ignis-android/releases/tag/${info.tagName}")
+                        )
+                        startActivity(intent)
+                    } catch (_: Exception) {}
+                } else {
+                    showAppUpdateDownloadDialog(info)
+                }
+            }
+            .setNegativeButton("稍后再说", null)
+            .show()
+    }
+
+    private fun showAppUpdateDownloadDialog(info: AppUpdateManager.UpdateInfo) {
+        val dialogBinding = DialogAppUpdateBinding.inflate(layoutInflater)
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogBinding.root)
+            .setCancelable(false)
+            .create()
+
+        dialogBinding.tvUpdateTitle.text = "⬇️ 正在下载 ${info.tagName}"
+        var downloadJob: kotlinx.coroutines.Job? = null
+
+        fun startDownload() {
+            dialogBinding.btnRetryUpdate.visibility = View.GONE
+            dialogBinding.btnCloseUpdate.text = "取消"
+            dialogBinding.pbUpdateDownload.progress = 0
+            dialogBinding.tvUpdateProgress.text = "正在连接下载源..."
+            dialogBinding.tvUpdateLog.text = ""
+
+            downloadJob = lifecycleScope.launch {
+                appUpdateManager.downloadApk(
+                    updateInfo = info,
+                    callback = object : AppUpdateManager.DownloadCallback {
+                        override fun onLog(message: String) {
+                            runOnUiThread {
+                                dialogBinding.tvUpdateLog.append("$message\n")
+                            }
+                        }
+
+                        override fun onProgress(
+                            percentage: Float,
+                            downloadedBytes: Long,
+                            totalBytes: Long,
+                            speed: String
+                        ) {
+                            runOnUiThread {
+                                dialogBinding.pbUpdateDownload.progress = percentage.toInt()
+                                val mbDone = String.format("%.2f", downloadedBytes / 1024f / 1024f)
+                                val mbTotal = if (totalBytes > 0) String.format("%.2f", totalBytes / 1024f / 1024f) else "?"
+                                dialogBinding.tvUpdateProgress.text = "下载中: $mbDone MB / $mbTotal MB @ $speed (${percentage.toInt()}%)"
+                            }
+                        }
+
+                        override fun onSuccess(apkFile: File) {
+                            runOnUiThread {
+                                dialog.dismiss()
+                                installDownloadedApk(apkFile)
+                            }
+                        }
+
+                        override fun onError(error: String) {
+                            runOnUiThread {
+                                dialogBinding.tvUpdateProgress.text = "下载失败"
+                                dialogBinding.tvUpdateLog.append("❌ $error\n")
+                                dialogBinding.btnCloseUpdate.text = "关闭"
+                                dialogBinding.btnRetryUpdate.visibility = View.VISIBLE
+                                Toast.makeText(this@MainActivity, "下载失败: $error", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        dialogBinding.btnCloseUpdate.setOnClickListener {
+            downloadJob?.cancel()
+            dialog.dismiss()
+        }
+
+        dialogBinding.btnRetryUpdate.setOnClickListener {
+            startDownload()
+        }
+
+        dialog.show()
+        startDownload()
+    }
+
+    private fun installDownloadedApk(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile
+            AlertDialog.Builder(this)
+                .setTitle("需要安装应用权限")
+                .setMessage("安装包已下载完成，请在系统设置中允许 OBServer 安装未知来源应用，授权返回后将自动继续安装。")
+                .setPositiveButton("去授权") { _, _ ->
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "无法打开安装权限设置: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("取消") { _, _ ->
+                    pendingInstallApk = null
+                }
+                .show()
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        try {
+            val intent = appUpdateManager.buildInstallIntent(apkFile)
+            startActivity(intent)
+        } catch (e: Exception) {
+            Toast.makeText(this, "唤起系统安装器失败: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun refreshVaultList() {
